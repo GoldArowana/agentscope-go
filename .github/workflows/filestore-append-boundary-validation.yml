@@ -1,0 +1,51 @@
+name: FileStore append boundary validation
+
+on:
+  push:
+    branches:
+      - validation/filestore-append-boundary-974f523b
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: local
+      GOMAXPROCS: "2"
+    steps:
+      - name: Check out the exact test-only source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoldArowana/agentscope-go
+          ref: 696a9b0514d5f83a487bec0d1074079e91022ae7
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source identity and unchanged tracked files
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY" = "GoldArowana/agentscope-go"
+          test "$(git rev-parse HEAD)" = "696a9b0514d5f83a487bec0d1074079e91022ae7"
+          test "$(git rev-parse HEAD^{tree})" = "ff3b7bc3163a1f4876afd20ae4055bfc68fa0d5c"
+          test "$(git rev-parse HEAD^)" = "12f8eebddf9aa370f2904cc1b8835aeae968df67"
+          git diff HEAD --exit-code
+          git show --stat --oneline HEAD
+      - name: Set up the repository's Go compiler line
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Run the real memory-package boundary regression
+        shell: bash
+        run: |
+          go version
+          go test ./pkg/agentscope/middleware/memory -run '^TestFileStore_AppendPreservesLastRecordBoundary$' -count=1 -v
+      - name: Verify no tracked source was rewritten
+        if: always()
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "696a9b0514d5f83a487bec0d1074079e91022ae7"
+          test "$(git rev-parse HEAD^{tree})" = "ff3b7bc3163a1f4876afd20ae4055bfc68fa0d5c"
+          git diff HEAD --exit-code
