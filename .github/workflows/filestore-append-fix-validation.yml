@@ -1,0 +1,423 @@
+name: FileStore append fix validation
+on:
+  push:
+    branches:
+      - validation/filestore-append-fix-974f523b
+permissions:
+  contents: read
+jobs:
+  source-validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+      GOMAXPROCS: "2"
+    steps:
+      - name: Check out final candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoldArowana/agentscope-go
+          ref: 3c62f1c646a262bb44394077ea796bed4a93a0ef
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out unchanged upstream baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: agentscope-ai/agentscope-go
+          ref: 12f8eebddf9aa370f2904cc1b8835aeae968df67
+          path: .validation-base
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify both source identities
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "3c62f1c646a262bb44394077ea796bed4a93a0ef"
+          test "$(git rev-parse HEAD^{tree})" = "3af8a5515ded5f4d8000be0992cda1352a52f1aa"
+          test "$(git rev-parse HEAD^)" = "12f8eebddf9aa370f2904cc1b8835aeae968df67"
+          test "$(git -C .validation-base rev-parse HEAD)" = "12f8eebddf9aa370f2904cc1b8835aeae968df67"
+          test "$(git -C .validation-base rev-parse HEAD^{tree})" = "dbddf1a225febfdf8ad31ffb8b163ce2b5b7d2ab"
+          git diff HEAD --exit-code
+          git -C .validation-base diff HEAD --exit-code
+      - name: Set up repository Go 1.25
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Prepare identical external probes
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/filestore-gate"
+          cat > "$RUNNER_TEMP/filestore-gate/regression.go" <<'GO_REGRESSION'
+          package memory
+          
+          import (
+          	"bytes"
+          	"context"
+          	"os"
+          	"path/filepath"
+          	"reflect"
+          	"strings"
+          	"testing"
+          )
+          
+          // Successful appends must remain readable after loading either a valid
+          // unterminated final record or a torn final record from an interrupted write.
+          func TestFileStore_AppendPreservesLastRecordBoundary(t *testing.T) {
+          	const valid = `{"id":"mem_1","text":"before restart","user_id":"u1","agent_id":"a"}`
+          	const torn = `{"id":"mem_2","text":"interrupted`
+          	cases := []struct {
+          		name string
+          		raw  string
+          	}{
+          		{"valid_with_lf_control", valid + "\n"},
+          		{"valid_without_lf", valid},
+          		{"torn_tail_without_lf", valid + "\n" + torn},
+          		{"torn_tail_with_lf_control", valid + "\n" + torn + "\n"},
+          	}
+          	for _, tc := range cases {
+          		t.Run(tc.name, func(t *testing.T) {
+          			dir := t.TempDir()
+          			if err := os.WriteFile(filepath.Join(dir, FileStoreFilename), []byte(tc.raw), 0o644); err != nil {
+          				t.Fatal(err)
+          			}
+          			ctx := context.Background()
+          			store, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			before, err := store.List(ctx, "u1")
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			if len(before) != 1 || before[0].Text != "before restart" {
+          				t.Fatalf("accepted seed must load one intact record: %+v", before)
+          			}
+          			readBack, err := os.ReadFile(filepath.Join(dir, FileStoreFilename))
+          			if err != nil || string(readBack) != tc.raw {
+          				t.Fatalf("loading changed the backing file: %q err=%v", readBack, err)
+          			}
+          			if err := store.Add(ctx, "after recovery", "u1", "a"); err != nil {
+          				t.Fatal(err)
+          			}
+          			want := []string{"before restart", "after recovery"}
+          			live, err := store.List(ctx, "u1")
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			if got := fileStoreBoundaryTexts(live); !reflect.DeepEqual(got, want) {
+          				t.Fatalf("successful Add not visible immediately: got=%q want=%q", got, want)
+          			}
+          			reopened, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			persisted, err := reopened.List(ctx, "u1")
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			if got := fileStoreBoundaryTexts(persisted); !reflect.DeepEqual(got, want) {
+          				t.Fatalf("successful Add lost after reopen: got=%q want=%q", got, want)
+          			}
+          		})
+          	}
+          }
+          
+          func fileStoreBoundaryTexts(memories []Memory) []string {
+          	texts := make([]string, 0, len(memories))
+          	for _, memory := range memories {
+          		texts = append(texts, memory.Text)
+          	}
+          	return texts
+          }
+          
+          func TestFileStore_DeleteRewriteClearsPendingAppendBoundary(t *testing.T) {
+          	for _, keepSecond := range []bool{false, true} {
+          		t.Run(map[bool]string{false: "empty_after_delete", true: "one_survivor"}[keepSecond], func(t *testing.T) {
+          			dir := t.TempDir()
+          			path := filepath.Join(dir, FileStoreFilename)
+          			raw := `{"id":"mem_1","text":"first","user_id":"u1"}`
+          			if keepSecond {
+          				raw += "\n" + `{"id":"mem_2","text":"second","user_id":"u1"}`
+          			}
+          			if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+          				t.Fatal(err)
+          			}
+          			store, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			ctx := context.Background()
+          			if err := store.Delete(ctx, "mem_1"); err != nil {
+          				t.Fatal(err)
+          			}
+          			if err := store.Add(ctx, "new", "u1", ""); err != nil {
+          				t.Fatal(err)
+          			}
+          			reopened, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			persisted, err := reopened.List(ctx, "u1")
+          			want := []string{"new"}
+          			wantID := "mem_2"
+          			if keepSecond {
+          				want = []string{"second", "new"}
+          				wantID = "mem_3"
+          			}
+          			if err != nil || !reflect.DeepEqual(fileStoreBoundaryTexts(persisted), want) {
+          				t.Fatalf("delete then append did not persist: %+v err=%v", persisted, err)
+          			}
+          			if persisted[len(persisted)-1].ID != wantID {
+          				t.Fatalf("ID did not continue after deletion: %+v", persisted)
+          			}
+          			data, err := os.ReadFile(path)
+          			if err != nil || bytes.Count(data, []byte{'\n'}) != len(want) || strings.Contains(string(data), "\n\n") {
+          				t.Fatalf("append added an empty JSONL row: %q err=%v", data, err)
+          			}
+          		})
+          	}
+          }
+          GO_REGRESSION
+          cat > "$RUNNER_TEMP/filestore-gate/external.go" <<'GO_EXTERNAL'
+          package memory
+          
+          import (
+          	"bytes"
+          	"context"
+          	"os"
+          	"path/filepath"
+          	"reflect"
+          	"testing"
+          )
+          
+          func TestFileStore_UnterminatedTailReadsDoNotChangeFile(t *testing.T) {
+          	const valid = `{"id":"mem_1","text":"before restart","user_id":"u1"}`
+          	for _, raw := range []string{valid, valid + "\n" + `{"id":"mem_2","text":"interrupted`} {
+          		t.Run(raw, func(t *testing.T) {
+          			dir := t.TempDir()
+          			path := filepath.Join(dir, FileStoreFilename)
+          			if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+          				t.Fatal(err)
+          			}
+          			store, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			ctx := context.Background()
+          			if _, err := store.List(ctx, "u1"); err != nil {
+          				t.Fatal(err)
+          			}
+          			if _, err := store.Search(ctx, "before", "u1", nil); err != nil {
+          				t.Fatal(err)
+          			}
+          			if err := store.Add(ctx, "", "u1", ""); err != nil {
+          				t.Fatal(err)
+          			}
+          			after, err := os.ReadFile(path)
+          			if err != nil || !bytes.Equal(after, []byte(raw)) {
+          				t.Fatalf("read or empty Add changed file: bytes=%q err=%v", after, err)
+          			}
+          		})
+          	}
+          }
+          
+          func TestFileStore_AppendBoundarySurvivesFailedOperations(t *testing.T) {
+          	for _, operation := range []string{"add", "delete"} {
+          		t.Run(operation, func(t *testing.T) {
+          			dir := t.TempDir()
+          			path := filepath.Join(dir, FileStoreFilename)
+          			const raw = `{"id":"mem_1","text":"before restart","user_id":"u1"}`
+          			if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+          				t.Fatal(err)
+          			}
+          			store, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			ctx := context.Background()
+          			if _, err := store.List(ctx, "u1"); err != nil {
+          				t.Fatal(err)
+          			}
+          			backup := path + ".saved"
+          			if err := os.Rename(path, backup); err != nil {
+          				t.Fatal(err)
+          			}
+          			if err := os.Mkdir(path, 0o755); err != nil {
+          				t.Fatal(err)
+          			}
+          			if operation == "add" {
+          				err = store.Add(ctx, "rejected", "u1", "")
+          			} else {
+          				err = store.Delete(ctx, "mem_1")
+          			}
+          			if err == nil {
+          				t.Fatal("writing over a directory must fail")
+          			}
+          			live, err := store.List(ctx, "u1")
+          			if err != nil || len(live) != 1 || live[0].Text != "before restart" {
+          				t.Fatalf("failed operation changed live state: %+v err=%v", live, err)
+          			}
+          			if err := os.Remove(path); err != nil {
+          				t.Fatal(err)
+          			}
+          			if err := os.Rename(backup, path); err != nil {
+          				t.Fatal(err)
+          			}
+          			if err := store.Add(ctx, "after retry", "u1", ""); err != nil {
+          				t.Fatal(err)
+          			}
+          			reopened, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			persisted, err := reopened.List(ctx, "u1")
+          			want := []string{"before restart", "after retry"}
+          			if err != nil || !reflect.DeepEqual(fileStoreBoundaryTexts(persisted), want) {
+          				t.Fatalf("retry did not persist: %+v err=%v", persisted, err)
+          			}
+          			if persisted[1].ID != "mem_2" {
+          				t.Fatalf("failed operation consumed an ID: %+v", persisted)
+          			}
+          		})
+          	}
+          }
+          
+          func TestFileStore_LoadedStoreCanAppendToWriteOnlyFile(t *testing.T) {
+          	dir := t.TempDir()
+          	path := filepath.Join(dir, FileStoreFilename)
+          	const raw = `{"id":"mem_1","text":"before restart","user_id":"u1"}`
+          	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+          		t.Fatal(err)
+          	}
+          	store, err := NewFileStore(dir)
+          	if err != nil {
+          		t.Fatal(err)
+          	}
+          	ctx := context.Background()
+          	if _, err := store.List(ctx, "u1"); err != nil {
+          		t.Fatal(err)
+          	}
+          	if err := os.Chmod(path, 0o200); err != nil {
+          		t.Fatal(err)
+          	}
+          	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+          	if readable, err := os.Open(path); err == nil {
+          		_ = readable.Close()
+          		t.Skip("filesystem does not enforce write-only file permissions")
+          	}
+          	if err := store.Add(ctx, "after recovery", "u1", ""); err != nil {
+          		t.Fatalf("loaded store must retain write-only append support: %v", err)
+          	}
+          	if err := os.Chmod(path, 0o600); err != nil {
+          		t.Fatal(err)
+          	}
+          	reopened, err := NewFileStore(dir)
+          	if err != nil {
+          		t.Fatal(err)
+          	}
+          	persisted, err := reopened.List(ctx, "u1")
+          	want := []string{"before restart", "after recovery"}
+          	if err != nil || !reflect.DeepEqual(fileStoreBoundaryTexts(persisted), want) {
+          		t.Fatalf("write-only append did not persist: %+v err=%v", persisted, err)
+          	}
+          }
+          GO_EXTERNAL
+          cat > "$RUNNER_TEMP/filestore-gate/quality-probe.sh" <<'QUALITY_SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SOURCE_CHECKOUT="$1"
+          FIXTURE_DIR="$2"
+          QUALITY_LOG="$3"
+          cd "$SOURCE_CHECKOUT"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD^{tree})"
+          printf "quality_source agentscope-ai/agentscope-go %s %s\n" "$SOURCE_SHA" "$SOURCE_TREE" > "$QUALITY_LOG"
+          MAIN_TEST="pkg/agentscope/middleware/memory/file_store_append_boundary_test.go"
+          EXTERNAL_TEST="pkg/agentscope/middleware/memory/file_store_append_external_test.go"
+          MAIN_TRACKED=false
+          if git ls-files --error-unmatch "$MAIN_TEST" >/dev/null 2>&1; then
+            MAIN_TRACKED=true
+            cmp "$FIXTURE_DIR/regression.go" "$MAIN_TEST"
+          else
+            cp "$FIXTURE_DIR/regression.go" "$MAIN_TEST"
+          fi
+          cp "$FIXTURE_DIR/external.go" "$EXTERNAL_TEST"
+          cleanup() {
+            rm -f "$EXTERNAL_TEST"
+            if [ "$MAIN_TRACKED" = false ]; then rm -f "$MAIN_TEST"; fi
+          }
+          trap cleanup EXIT
+          set +e
+          go test ./pkg/agentscope/middleware/memory -run '^(TestFileStore_AppendPreservesLastRecordBoundary|TestFileStore_DeleteRewriteClearsPendingAppendBoundary|TestFileStore_UnterminatedTailReadsDoNotChangeFile|TestFileStore_AppendBoundarySurvivesFailedOperations|TestFileStore_LoadedStoreCanAppendToWriteOnlyFile)$' -count=1 -v 2>&1 | tee -a "$QUALITY_LOG"
+          QUALITY_STATUS="${PIPESTATUS[0]}"
+          set -e
+          if grep -q -- "--- PASS: TestFileStore_AppendPreservesLastRecordBoundary/valid_with_lf_control" "$QUALITY_LOG"; then
+            printf "quality_control valid_lf_preserved\n" | tee -a "$QUALITY_LOG"
+          fi
+          if [ "$QUALITY_STATUS" -eq 0 ]; then
+            printf "quality_result passed\n" | tee -a "$QUALITY_LOG"
+          elif [ "$QUALITY_STATUS" -eq 1 ] && grep -q -- "--- FAIL: TestFileStore_AppendPreservesLastRecordBoundary/valid_without_lf" "$QUALITY_LOG" && grep -q -- "--- FAIL: TestFileStore_AppendPreservesLastRecordBoundary/torn_tail_without_lf" "$QUALITY_LOG"; then
+            printf "quality_result behavior_mismatch\n" | tee -a "$QUALITY_LOG"
+          fi
+          printf "quality_exit %s\n" "$QUALITY_STATUS" | tee -a "$QUALITY_LOG"
+          exit "$QUALITY_STATUS"
+          QUALITY_SCRIPT
+          go version | tee "$RUNNER_TEMP/filestore-gate/environment.txt"
+          sha256sum go.mod go.sum | tee -a "$RUNNER_TEMP/filestore-gate/environment.txt"
+      - name: Observe baseline mismatch with the same probe
+        shell: bash
+        run: |
+          set +e
+          bash "$RUNNER_TEMP/filestore-gate/quality-probe.sh" "$GITHUB_WORKSPACE/.validation-base" "$RUNNER_TEMP/filestore-gate" "$RUNNER_TEMP/filestore-gate/baseline.log"
+          status=$?
+          set -e
+          test "$status" -eq 1
+          grep -q "^quality_result behavior_mismatch$" "$RUNNER_TEMP/filestore-gate/baseline.log"
+      - name: Verify final candidate with the same probe
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/filestore-gate/quality-probe.sh" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/filestore-gate" "$RUNNER_TEMP/filestore-gate/candidate.log"
+      - name: Measure baseline touched-package coverage
+        shell: bash
+        working-directory: .validation-base
+        run: |
+          go test -count=1 -coverprofile="$RUNNER_TEMP/filestore-gate/memory-base.out" ./pkg/agentscope/middleware/memory
+          go tool cover -func="$RUNNER_TEMP/filestore-gate/memory-base.out" | tee "$RUNNER_TEMP/filestore-gate/memory-base.txt"
+      - name: Build, vet, test and race-test the final source
+        shell: bash
+        run: |
+          go build ./...
+          go build ./examples/...
+          go vet ./...
+          go test -count=1 ./...
+          go test -race -count=1 ./...
+      - name: Run the repository lint tool
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          version: v2.14.0
+      - name: Verify package coverage and the actual library floor
+        shell: bash
+        run: |
+          go test -count=1 -coverprofile="$RUNNER_TEMP/filestore-gate/memory-candidate.out" ./pkg/agentscope/middleware/memory
+          go tool cover -func="$RUNNER_TEMP/filestore-gate/memory-candidate.out" | tee "$RUNNER_TEMP/filestore-gate/memory-candidate.txt"
+          before=$(tail -1 "$RUNNER_TEMP/filestore-gate/memory-base.txt" | awk '{print $NF}' | tr -d '%')
+          after=$(tail -1 "$RUNNER_TEMP/filestore-gate/memory-candidate.txt" | awk '{print $NF}' | tr -d '%')
+          awk -v before="$before" -v after="$after" 'BEGIN { if (after+0 < before+0) exit 1; print "Touched package coverage: " before "% -> " after "%" }'
+          make cover-check
+          cp /tmp/agentscope-cover-pkg.out "$RUNNER_TEMP/filestore-gate/library-candidate.out"
+      - name: Always verify tracked source did not change
+        if: always()
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "3c62f1c646a262bb44394077ea796bed4a93a0ef"
+          test "$(git rev-parse HEAD^{tree})" = "3af8a5515ded5f4d8000be0992cda1352a52f1aa"
+          git diff HEAD --exit-code
+          git -C .validation-base diff HEAD --exit-code
+      - name: Preserve bounded validation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: filestore-append-fix-974f523b
+          path: ${{ runner.temp }}/filestore-gate
+          retention-days: 7
+          if-no-files-found: error
