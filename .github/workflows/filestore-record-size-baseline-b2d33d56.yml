@@ -1,0 +1,142 @@
+name: FileStore record-size baseline
+'on':
+  push:
+    branches:
+      - validation/memory-record-size-b2d33d56
+permissions:
+  contents: read
+jobs:
+  native-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: agentscope-ai/agentscope-go
+          ref: a0e42f0b101160cd2ff6a6aeb1304231830897b7
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Run the native memory package control and baseline case
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a0e42f0b101160cd2ff6a6aeb1304231830897b7
+          test "$(git rev-parse HEAD^{tree})" = 01fea735227b37131cf386916fa255fb5493be9c
+          git diff HEAD --exit-code
+          go version
+          sha256sum go.mod go.sum
+          probe=pkg/agentscope/middleware/memory/file_store_record_size_test.go
+          test ! -e "$probe"
+          trap 'rm -f "$probe"' EXIT
+          cat > "$probe" <<'GO_SOURCE'
+          package memory
+
+          import (
+          	"bytes"
+          	"context"
+          	"os"
+          	"path/filepath"
+          	"strings"
+          	"testing"
+          )
+
+          func TestFileStore_RecordSizePersistence(t *testing.T) {
+          	const (
+          		user  = "project-team"
+          		agent = "handover"
+          		seed  = "Release handover notes"
+          	)
+          	ctx := context.Background()
+          	t.Run("ordinary_document_reopens", func(t *testing.T) {
+          		dir := t.TempDir()
+          		store, err := NewFileStore(dir)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		note := strings.Repeat("Build & deploy <staging>\n", 100)
+          		if err := store.Add(ctx, note, user, agent); err != nil {
+          			t.Fatal(err)
+          		}
+          		reopened, err := NewFileStore(dir)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		list, err := reopened.List(ctx, user)
+          		if err != nil || len(list) != 1 || list[0].Text != note {
+          			t.Fatalf("document round trip: got %d records, err=%v", len(list), err)
+          		}
+          		found, err := reopened.Search(ctx, "deploy", user, &SearchOptions{AgentID: agent})
+          		if err != nil || len(found) != 1 || found[0].ID != "mem_1" {
+          			t.Fatalf("document search: got %d records, err=%v", len(found), err)
+          		}
+          	})
+
+          	t.Run("encoded_document_exceeds_reader_limit", func(t *testing.T) {
+          		dir := t.TempDir()
+          		store, err := NewFileStore(dir)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		if err := store.Add(ctx, seed, user, agent); err != nil {
+          			t.Fatal(err)
+          		}
+          		path := filepath.Join(dir, FileStoreFilename)
+          		before, err := os.ReadFile(path)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		note := strings.Repeat("Build & deploy <staging>\n", 120000)
+          		if addErr := store.Add(ctx, note, user, agent); addErr == nil {
+          			reopened, err := NewFileStore(dir)
+          			if err != nil {
+          				t.Fatal(err)
+          			}
+          			_, listErr := reopened.List(ctx, user)
+          			_, searchErr := reopened.Search(ctx, "handover", user, nil)
+          			t.Fatalf("oversized record accepted: reopen List error=%v; Search error=%v", listErr, searchErr)
+          		}
+          		after, err := os.ReadFile(path)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		if !bytes.Equal(before, after) {
+          			t.Fatal("rejected record changed bytes on disk")
+          		}
+          		live, err := store.List(ctx, user)
+          		if err != nil || len(live) != 1 || live[0].ID != "mem_1" || live[0].Text != seed {
+          			t.Fatalf("rejected record changed live memories: got %d records, err=%v", len(live), err)
+          		}
+          		if err := store.Add(ctx, "Release signed off", user, agent); err != nil {
+          			t.Fatal(err)
+          		}
+          		reopened, err := NewFileStore(dir)
+          		if err != nil {
+          			t.Fatal(err)
+          		}
+          		persisted, err := reopened.List(ctx, user)
+          		if err != nil || len(persisted) != 2 || persisted[0].Text != seed || persisted[1].ID != "mem_2" {
+          			t.Fatalf("reopen after rejected record: got %d records, err=%v", len(persisted), err)
+          		}
+          		found, err := reopened.Search(ctx, "handover", user, &SearchOptions{AgentID: agent})
+          		if err != nil || len(found) != 1 || found[0].ID != "mem_1" {
+          			t.Fatalf("search after rejected record: got %d records, err=%v", len(found), err)
+          		}
+          	})
+          }
+          GO_SOURCE
+          printf "quality_source agentscope-ai/agentscope-go %s %s\n" "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+          set +e
+          go test ./pkg/agentscope/middleware/memory -run '^(TestFileStore_RecordSizePersistence|TestFileStore_OverlongLineFailsWholeLoad)$' -count=1 -v 2>&1 | tee "$RUNNER_TEMP/filestore-baseline.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf 'quality_exit %s\n' "$status"
+          test "$status" -eq 1
+          grep -Fq 'oversized record accepted: reopen List error=memory: read store file: bufio.Scanner: token too long; Search error=memory: read store file: bufio.Scanner: token too long' "$RUNNER_TEMP/filestore-baseline.log"
+          grep -Fq -- '--- PASS: TestFileStore_RecordSizePersistence/ordinary_document_reopens' "$RUNNER_TEMP/filestore-baseline.log"
+          grep -Fq -- '--- PASS: TestFileStore_OverlongLineFailsWholeLoad' "$RUNNER_TEMP/filestore-baseline.log"
